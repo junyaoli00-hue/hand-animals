@@ -1,0 +1,768 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>像素动物与星河亮片 - 手势交互</title>
+    <!-- 引入 Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- 引入 MediaPipe Hands 与 Camera Utils -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <style>
+        /* 基础全屏样式 */
+        * {
+            box-sizing: border-box;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #1a1b26;
+            font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        }
+        /* 视频铺满视口并做水平镜像（自拍视角） */
+        #videoElement {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            object-fit: cover;
+            transform: scaleX(-1);
+            z-index: 1;
+        }
+        /* 叠加特效画布 */
+        #overlayCanvas {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            pointer-events: none;
+            z-index: 2;
+        }
+        /* 提示胶囊动画 */
+        @keyframes float {
+            0%, 100% { transform: translateY(0px); }
+            50% { transform: translateY(-6px); }
+        }
+        .animate-float {
+            animation: float 3s ease-in-out infinite;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- 实时摄像头视频层（镜像） -->
+    <video id="videoElement" autoplay playsinline muted></video>
+
+    <!-- 特效渲染 Canvas 层 -->
+    <canvas id="overlayCanvas"></canvas>
+
+    <!-- 首次手势引导提示（右上/底部居中悬浮） -->
+    <div id="guideBanner" class="fixed bottom-8 left-1/2 -translate-x-1/2 z-20 transition-opacity duration-500 pointer-events-none px-4 w-full max-w-md">
+        <div class="animate-float bg-white/85 backdrop-blur-md border-2 border-[#636FA4]/40 shadow-xl rounded-2xl px-5 py-3.5 text-center flex flex-col sm:flex-row items-center justify-center gap-2 sm:gap-4">
+            <div class="flex items-center gap-2 text-sm font-semibold text-[#4A5582]">
+                <span class="text-lg">🖐️</span>
+                <span>五指全部伸直召唤小动物</span>
+            </div>
+            <div class="hidden sm:block w-px h-4 bg-[#636FA4]/30"></div>
+            <div class="flex items-center gap-2 text-sm font-semibold text-[#4A5582]">
+                <span class="text-lg">✊</span>
+                <span>握拳散发星河亮片</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- 右上角状态指示器（小巧美观） -->
+    <div id="statusBadge" class="fixed top-4 right-4 z-20 bg-black/40 backdrop-blur-md border border-white/20 text-white text-xs px-3 py-1.5 rounded-full flex items-center gap-2 transition-opacity duration-300">
+        <span id="statusDot" class="w-2 h-2 rounded-full bg-yellow-400 animate-pulse"></span>
+        <span id="statusText">正在启动摄像头与模型...</span>
+    </div>
+
+    <!-- 摄像头权限被拒绝 / 设备不可用提示层 -->
+    <div id="errorOverlay" class="hidden fixed inset-0 z-30 bg-[#1a1b26]/95 backdrop-blur-lg flex items-center justify-center p-6">
+        <div class="bg-white rounded-3xl max-w-sm w-full p-8 text-center shadow-2xl border-4 border-[#636FA4]/30">
+            <div class="w-16 h-16 mx-auto mb-4 rounded-2xl bg-[#FCE4EC] flex items-center justify-center text-3xl">
+                📷
+            </div>
+            <h2 class="text-xl font-bold text-[#3D4670] mb-2">无法开启摄像头</h2>
+            <p id="errorMessage" class="text-sm text-gray-600 leading-relaxed mb-6">
+                请允许网页访问您的摄像头权限，或检查设备是否有可用的摄像头。
+            </p>
+            <button id="retryBtn" class="w-full py-3 rounded-xl bg-[#636FA4] hover:bg-[#525d8f] active:scale-95 transition text-white font-semibold shadow-md">
+                重新尝试开启
+            </button>
+        </div>
+    </div>
+
+    <script>
+        // ==========================================
+        // 1. 全局配置与参考图配色定义
+        // ==========================================
+        const MAX_HANDS = 5;           // 最多同时识别处理 5 只手
+        const MAX_PARTICLES = 300;     // 亮片粒子总数上限
+        const FADE_OUT_MS = 150;       // 小动物消失渐隐时长 (ms)
+
+        // 参考图一：深蓝紫描边与马卡龙粉彩配色
+        const OUTLINE_COLOR = '#636FA4';
+        const WHITE_COLOR = '#FFFFFF';
+        const PASTEL_PALETTES = [
+            // 0: 兔 (粉红 + 浅天蓝 + 薄荷绿点缀 + 淡紫，高度还原图一)
+            { bodyA: '#FAD1EA', bodyB: '#C7EAFF', accent: '#C8F7C5', shadow: '#D8CEF6', eye: '#636FA4' },
+            // 1: 猫 (浅天蓝 + 奶黄 + 淡粉)
+            { bodyA: '#C7EAFF', bodyB: '#FFF3C4', accent: '#FAD1EA', shadow: '#C8D8F8', eye: '#5C6BC0' },
+            // 2: 熊 (奶黄 + 蜜桃橙 + 浅粉)
+            { bodyA: '#FFF3C4', bodyB: '#FFE0CC', accent: '#FAD1EA', shadow: '#EEDAB8', eye: '#636FA4' },
+            // 3: 狐狸 (蜜桃橙 + 淡紫 + 薄荷绿)
+            { bodyA: '#FFD8CC', bodyB: '#E2D4F8', accent: '#C8F7C5', shadow: '#E8C5D8', eye: '#5C6BC0' },
+            // 4: 狗 (薄荷绿 + 浅天蓝 + 奶黄)
+            { bodyA: '#CEF5D5', bodyB: '#C7EAFF', accent: '#FFF3C4', shadow: '#BFE4E0', eye: '#636FA4' }
+        ];
+
+        // 参考图二：柔和粉彩/霓虹马卡龙色系星河亮片
+        const GLITTER_COLORS = [
+            '#A8F5C8', // 薄荷绿
+            '#FFB8D9', // 浅粉
+            '#C8B6FF', // 淡紫
+            '#A0E0FF', // 浅蓝
+            '#FFF3A8', // 淡黄
+            '#FFC2A1'  // 蜜桃橙
+        ];
+
+        // ==========================================
+        // 2. 像素小动物矩阵定义 (16x16 阶梯锯齿像素风)
+        // 符号说明:
+        // '.' 透明 | 'O' 深蓝紫描边 | 'W' 白色高光/脸颊 | 'A' 主色A | 'B' 主色B | 'C' 点缀色 | 'S' 阴影色 | 'E' 眼睛
+        // ==========================================
+        const ANIMAL_MATRICES = [
+            // 0: 小兔 (参考图一长耳造型)
+            [
+                "....OOO..OOO....",
+                "...OAWO..OWBO...",
+                "...OACO..OWBO...",
+                "...OAWO..OWBO...",
+                "...OACOOOOWBO...",
+                "..OWAAWWWWWBWO..",
+                "..OWAWWWWWWBWO..",
+                "..OWAAAAWWBBWO..",
+                "..OWAAWWWWBBWO..",
+                "..OWAWEWWWEBWO..",
+                "..OWAWEWWWEBWO..",
+                "..OWAAWWWWBBWO..",
+                "...OWWBBBBBSO...",
+                "....OWSSSSSO....",
+                ".....OOOOOO.....",
+                "................"
+            ],
+            // 1: 小猫 (尖三角耳)
+            [
+                "..OO........OO..",
+                ".OAAO......OBBO.",
+                ".OACOOOOOOOOCCO.",
+                ".OAWAAWWWWBWWBO.",
+                ".OWAAAAWWBBBBWO.",
+                ".OWAAAWWWBBBBWO.",
+                ".OWAAWWWWBBBBWO.",
+                ".OWAWEWWWEBWWWO.",
+                ".OWAWEWWWEBWWWO.",
+                ".OWAWAAWWBWBWWO.",
+                ".OWWAAWWWWBBSWO.",
+                "..OWWBBBBBBSSO..",
+                "...OOWWWWWSSO...",
+                "....OOOOOOOO....",
+                "................",
+                "................"
+            ],
+            // 2: 小熊 (圆滚滚双耳)
+            [
+                "..OOO......OOO..",
+                ".OACOO....OOCBO.",
+                ".OAAOOOOOOOOOBO.",
+                ".OAWAAWWWWBWWBO.",
+                ".OWAAAAWWBBBBWO.",
+                ".OWAAWWWWBBBBWO.",
+                ".OWAAWWWWBBBBWO.",
+                ".OWAWEWWWEBWWWO.",
+                ".OWAWEWWWEBWWWO.",
+                ".OWACWWAAWWCWWO.",
+                ".OWWWAAWWBBBSWO.",
+                "..OWWBBBBBBSSO..",
+                "...OOWWWWWSSO...",
+                "....OOOOOOOO....",
+                "................",
+                "................"
+            ],
+            // 3: 小狐狸 (俏皮大尖耳)
+            [
+                ".OOO........OOO.",
+                ".OACOO....OOCBO.",
+                ".OAAAWOOOOOBBBO.",
+                ".OAAWWAAAABBWWBO",
+                ".OWAAAAWWBBBBWWO",
+                ".OWAAWWWWBBBBWWO",
+                ".OWAAWWWWBBBBWWO",
+                ".OWAWEWWWEBWWWO.",
+                ".OWAWEWWWEBWWWO.",
+                ".OWWWWWAAWWWWSO.",
+                "..OWWWBBBBBBSSO.",
+                "...OOWWWWWWWOO..",
+                ".....OOOOOOO....",
+                "................",
+                "................",
+                "................"
+            ],
+            // 4: 小狗 (软萌垂耳)
+            [
+                "....OOOOOOOO....",
+                "...OAAWWWWBBO...",
+                "..OWAAWWWWBBWO..",
+                ".OOOWAWWWWBWOOO.",
+                "OACOWWWWWWWBWCBO",
+                "OACOWWEWWWEWWCBO",
+                "OAAOWWEWWWEWWBBO",
+                "OAAOWWWAAWWWWBBO",
+                ".OOOWWBBBBBWOOO.",
+                "...OWWBBBBBSSO..",
+                "....OWWWWWSSO...",
+                ".....OOOOOOO....",
+                "................",
+                "................",
+                "................",
+                "................"
+            ]
+        ];
+
+        // 预渲染像素小动物为离屏 Canvas，提升帧率与描边/发光质感
+        const spriteCache = new Map();
+
+        function getAnimalSprite(animalIndex, hueShiftDeg = 0) {
+            const key = `${animalIndex}_${Math.round(hueShiftDeg)}`;
+            if (spriteCache.has(key)) return spriteCache.get(key);
+
+            const matrix = ANIMAL_MATRICES[animalIndex % ANIMAL_MATRICES.length];
+            const palette = PASTEL_PALETTES[animalIndex % PASTEL_PALETTES.length];
+            const grid = 16;
+            const px = 4; // 基础像素块大小
+            const size = grid * px;
+
+            const offCanvas = document.createElement('canvas');
+            offCanvas.width = size;
+            offCanvas.height = size;
+            const octx = offCanvas.getContext('2d');
+
+            for (let r = 0; r < grid; r++) {
+                const row = matrix[r];
+                for (let c = 0; c < grid; c++) {
+                    const ch = row[c];
+                    if (ch === '.') continue;
+                    let color = WHITE_COLOR;
+                    switch (ch) {
+                        case 'O': color = OUTLINE_COLOR; break;
+                        case 'W': color = WHITE_COLOR; break;
+                        case 'A': color = palette.bodyA; break;
+                        case 'B': color = palette.bodyB; break;
+                        case 'C': color = palette.accent; break;
+                        case 'S': color = palette.shadow; break;
+                        case 'E': color = palette.eye; break;
+                    }
+                    octx.fillStyle = color;
+                    octx.fillRect(c * px, r * px, px, px);
+                }
+            }
+
+            spriteCache.set(key, offCanvas);
+            return offCanvas;
+        }
+
+        // ==========================================
+        // 3. 状态管理：多手跟踪 & 粒子池
+        // ==========================================
+        const videoEl = document.getElementById('videoElement');
+        const canvas = document.getElementById('overlayCanvas');
+        const ctx = canvas.getContext('2d');
+        const guideBanner = document.getElementById('guideBanner');
+        const statusDot = document.getElementById('statusDot');
+        const statusText = document.getElementById('statusText');
+        const errorOverlay = document.getElementById('errorOverlay');
+        const errorMessage = document.getElementById('errorMessage');
+        const retryBtn = document.getElementById('retryBtn');
+
+        let hasTriggeredAnyGesture = false;
+        let lastHandsTimestamp = 0;
+
+        // 维护每只手的平滑状态 (最多5只手)
+        // 每只手保存: { mode: 'none'|'open'|'fist', tips: [...], scale: 1, lastSeen: ts, alpha: 0, hueShift: 0 }
+        const handStates = new Array(MAX_HANDS).fill(null).map((_, idx) => ({
+            active: false,
+            mode: 'none',          // 当前识别模式
+            lastOpenTime: 0,       // 上次处于“伸手”状态的时间戳（用于150ms防抖渐隐）
+            tips: [],              // 5个指尖的屏幕坐标 [{x,y}, ...]
+            lastScale: 1,          // 缩放比例
+            alpha: 0,              // 小动物当前不透明度 (0~1)
+            hueShift: idx * 28     // 不同手之间通过色相偏移做轻微区分
+        }));
+
+        // 亮片粒子数组 (对象池逻辑，上限 300)
+        const particles = [];
+
+        // 适配窗口尺寸
+        function resizeCanvas() {
+            const dpr = window.devicePixelRatio || 1;
+            canvas.width = Math.floor(window.innerWidth * dpr);
+            canvas.height = Math.floor(window.innerHeight * dpr);
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        // 隐藏首次引导提示
+        function hideGuideOnce() {
+            if (!hasTriggeredAnyGesture) {
+                hasTriggeredAnyGesture = true;
+                guideBanner.style.opacity = '0';
+                setTimeout(() => { guideBanner.style.display = 'none'; }, 500);
+            }
+        }
+
+        // ==========================================
+        // 4. 手势识别核心算法 (严格伸手与握拳互斥判定)
+        // ==========================================
+        function dist(a, b) {
+            return Math.hypot(a.x - b.x, a.y - b.y);
+        }
+
+        /**
+         * 判断单只手的状态:
+         * - 'open': 五根手指全部伸直（任一根弯曲/半弯曲均不触发）
+         * - 'fist': 五根手指弯曲收拢呈握拳状态
+         * - 'none': 其他中间状态
+         */
+        function classifyHand(lm) {
+            const wrist = lm[0];
+            const indexMcp = lm[5];
+            const middleMcp = lm[9];
+            const ringMcp = lm[13];
+            const pinkyMcp = lm[17];
+
+            // 手掌基准长度 (腕到中指根部)
+            const palmSize = Math.max(dist(wrist, middleMcp), 0.01);
+
+            // 1) 四指伸直检测: 指尖到腕部距离 > 第二关节(PIP)到腕部距离 * 1.12，且指尖离手掌足够远
+            const fingerChecks = [
+                { tip: 8,  pip: 6,  mcp: 5  }, // 食指
+                { tip: 12, pip: 10, mcp: 9  }, // 中指
+                { tip: 16, pip: 14, mcp: 13 }, // 无名指
+                { tip: 20, pip: 18, mcp: 17 }  // 小指
+            ];
+
+            let openCount = 0;
+            let curledCount = 0;
+
+            for (const f of fingerChecks) {
+                const dTipWrist = dist(lm[f.tip], wrist);
+                const dPipWrist = dist(lm[f.pip], wrist);
+                const dTipMcp   = dist(lm[f.tip], lm[f.mcp]);
+
+                // 优化：适度放宽伸直判定阈值，避免轻微侧手或远距离透视压缩导致漏判
+                if (dTipWrist > dPipWrist * 1.06 && dTipMcp > palmSize * 0.40) {
+                    openCount++;
+                }
+                // 握拳弯曲判定阈值
+                if (dTipWrist < dPipWrist * 1.04 || dTipMcp < palmSize * 0.46) {
+                    curledCount++;
+                }
+            }
+
+            // 2) 大拇指伸直/收拢检测（兼容更多张开角度）
+            const thumbTip = lm[4];
+            const thumbIp = lm[3];
+            const thumbMcp = lm[2];
+            const dThumbTipToPinkyMcp = dist(thumbTip, pinkyMcp);
+            const dThumbIpToPinkyMcp = dist(thumbIp, pinkyMcp);
+            const dThumbTipToIndexMcp = dist(thumbTip, indexMcp);
+            const dThumbTipToWrist = dist(thumbTip, wrist);
+            const dThumbMcpToWrist = dist(thumbMcp, wrist);
+
+            const isThumbOpen = (
+                (dThumbTipToPinkyMcp > dThumbIpToPinkyMcp * 1.02) &&
+                (dThumbTipToIndexMcp > palmSize * 0.34)
+            ) || (dThumbTipToWrist > dThumbMcpToWrist * 1.25 && dThumbTipToIndexMcp > palmSize * 0.38);
+
+            const isThumbCurled = (dThumbTipToIndexMcp < palmSize * 0.52) || (dist(thumbTip, ringMcp) < palmSize * 0.52);
+
+            // 互斥判定：五指全部伸直 -> 'open'
+            if (openCount === 4 && isThumbOpen) {
+                return { mode: 'open', palmSize };
+            }
+            // 握拳闭合 -> 'fist'
+            if (curledCount === 4 && isThumbCurled) {
+                return { mode: 'fist', palmSize };
+            }
+            return { mode: 'none', palmSize };
+        }
+
+        // 将归一化坐标转换为镜像后的屏幕像素坐标
+        // 精确补偿 video 的 object-fit: cover 缩放与裁剪偏移，确保小动物严丝合缝对齐每一根指尖
+        function toScreen(pt) {
+            const cw = window.innerWidth;
+            const ch = window.innerHeight;
+            const vw = videoEl.videoWidth || 1280;
+            const vh = videoEl.videoHeight || 720;
+
+            const videoRatio = vw / vh;
+            const screenRatio = cw / ch;
+
+            let renderW = cw;
+            let renderH = ch;
+            let offsetX = 0;
+            let offsetY = 0;
+
+            if (screenRatio > videoRatio) {
+                // 屏幕更宽：宽度铺满，上下被裁剪
+                renderW = cw;
+                renderH = cw / videoRatio;
+                offsetY = (ch - renderH) / 2;
+            } else {
+                // 屏幕更高（如竖屏手机）：高度铺满，左右被裁剪
+                renderH = ch;
+                renderW = ch * videoRatio;
+                offsetX = (cw - renderW) / 2;
+            }
+
+            return {
+                x: offsetX + (1 - pt.x) * renderW, // 与 video 的 scaleX(-1) 镜像保持完全一致
+                y: offsetY + pt.y * renderH
+            };
+        }
+
+        // 计算拳头轮廓的屏幕中心和半径
+        function getFistBounds(lm) {
+            const keyIndices = [0, 1, 2, 5, 9, 13, 17];
+            let sumX = 0, sumY = 0;
+            const pts = keyIndices.map(i => toScreen(lm[i]));
+            for (const p of pts) { sumX += p.x; sumY += p.y; }
+            const cx = sumX / pts.length;
+            const cy = sumY / pts.length;
+
+            let maxR = 0;
+            for (const p of pts) {
+                const r = Math.hypot(p.x - cx, p.y - cy);
+                if (r > maxR) maxR = r;
+            }
+            // 保障合理最小半径
+            const radius = Math.max(maxR * 1.1, 28);
+            return { cx, cy, radius };
+        }
+
+        // ==========================================
+        // 5. 四角星亮片粒子系统 (参考图二)
+        // ==========================================
+        function spawnGlitterBurst(cx, cy, fistRadius) {
+            // 每帧持续散发少量粒子，营造“满天星闪粉持续散发”感
+            const spawnCount = 4;
+            for (let i = 0; i < spawnCount; i++) {
+                if (particles.length >= MAX_PARTICLES) {
+                    // 超过上限时复用最旧粒子
+                    particles.shift();
+                }
+
+                const angle = Math.random() * Math.PI * 2;
+                // 初始位置在拳头轮廓内部及边缘随机分布
+                const startR = Math.random() * fistRadius;
+                const startX = cx + Math.cos(angle) * startR;
+                const startY = cy + Math.sin(angle) * startR;
+
+                // 最大扩散距离：拳头轮廓像素半径 × (1.8 ~ 2.2)
+                const maxDist = fistRadius * (1.8 + Math.random() * 0.4);
+                const speed = 1.6 + Math.random() * 2.8;
+
+                particles.push({
+                    x: startX,
+                    y: startY,
+                    originX: cx,
+                    originY: cy,
+                    maxDist: maxDist,
+                    vx: Math.cos(angle) * speed,
+                    vy: Math.sin(angle) * speed - (0.3 + Math.random() * 0.6), // 略微向上飘出
+                    size: 4 + Math.random() * 10, // 大星与小星错落
+                    aspect: 0.24 + Math.random() * 0.14, // 四角星长短轴比例，锐利纤细
+                    color: GLITTER_COLORS[Math.floor(Math.random() * GLITTER_COLORS.length)],
+                    rotation: Math.random() * Math.PI,
+                    rotSpeed: (Math.random() - 0.5) * 0.04,
+                    phase: Math.random() * Math.PI * 2,
+                    freq: 0.008 + Math.random() * 0.012,
+                    life: 0,
+                    maxLife: 700 + Math.random() * 650, // 生命周期 (ms)
+                    alpha: 1
+                });
+            }
+        }
+
+        // 绘制参考图二的四角星/十字星形亮片
+        function drawFourPointStar(ctx, x, y, size, aspect, rotation, color, alpha) {
+            ctx.save();
+            ctx.translate(x, y);
+            ctx.rotate(rotation);
+            ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+
+            const inner = size * aspect;
+            ctx.beginPath();
+            ctx.moveTo(0, -size);
+            ctx.lineTo(inner, -inner);
+            ctx.lineTo(size, 0);
+            ctx.lineTo(inner, inner);
+            ctx.lineTo(0, size);
+            ctx.lineTo(-inner, inner);
+            ctx.lineTo(-size, 0);
+            ctx.lineTo(-inner, -inner);
+            ctx.closePath();
+
+            ctx.fillStyle = color;
+            ctx.fill();
+
+            // 白色中心小高光
+            ctx.beginPath();
+            const core = size * 0.38;
+            const cIn = core * 0.35;
+            ctx.moveTo(0, -core);
+            ctx.lineTo(cIn, -cIn);
+            ctx.lineTo(core, 0);
+            ctx.lineTo(cIn, cIn);
+            ctx.lineTo(0, core);
+            ctx.lineTo(-cIn, cIn);
+            ctx.lineTo(-core, 0);
+            ctx.lineTo(-cIn, -cIn);
+            ctx.closePath();
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+            ctx.fill();
+
+            ctx.restore();
+        }
+
+        // ==========================================
+        // 6. MediaPipe 识别回调
+        // ==========================================
+        function onHandResults(results) {
+            const now = performance.now();
+            lastHandsTimestamp = now;
+
+            const multiLandmarks = results.multiHandLandmarks || [];
+            // 最多仅处理前 5 只手
+            const handCount = Math.min(multiLandmarks.length, MAX_HANDS);
+
+            // 先标记所有槽位本次未被更新
+            for (let i = 0; i < MAX_HANDS; i++) {
+                handStates[i].active = false;
+            }
+
+            for (let i = 0; i < handCount; i++) {
+                const lm = multiLandmarks[i];
+                const { mode, palmSize } = classifyHand(lm);
+                const state = handStates[i];
+                state.active = true;
+                state.mode = mode;
+
+                if (mode === 'open') {
+                    hideGuideOnce();
+                    state.lastOpenTime = now;
+                    // 记录五根手指指尖坐标 (拇指4, 食指8, 中指12, 无名指16, 小指20)
+                    state.tips = [lm[4], lm[8], lm[12], lm[16], lm[20]].map(toScreen);
+                    // 随距离轻微缩放：调优远距离下限与斜率，保证人离镜头较远时依然清晰可见
+                    const rawScale = palmSize * 4.8;
+                    state.lastScale = Math.max(0.55, Math.min(1.45, rawScale));
+                } else if (mode === 'fist') {
+                    hideGuideOnce();
+                    // 握拳时持续在拳头轮廓范围散发四角星亮片
+                    const { cx, cy, radius } = getFistBounds(lm);
+                    spawnGlitterBurst(cx, cy, radius);
+                    // 从伸手切换为握拳时，立即让小动物快速退场
+                    state.lastOpenTime = 0;
+                }
+            }
+        }
+
+        // ==========================================
+        // 7. 主渲染循环 (60fps 独立于识别频率，保持流畅)
+        // ==========================================
+        let prevTime = performance.now();
+
+        function renderLoop(now) {
+            const dt = Math.min(now - prevTime, 50); // ms 限制最大步长
+            prevTime = now;
+
+            ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+
+            // ---- A. 绘制像素风小动物 (伸手状态 + 150ms防抖短渐隐) ----
+            for (let i = 0; i < MAX_HANDS; i++) {
+                const st = handStates[i];
+                const elapsedSinceOpen = now - st.lastOpenTime;
+
+                if (st.mode === 'open' && st.active) {
+                    st.alpha = Math.min(1, st.alpha + dt / 80); // 轻快淡入
+                } else if (elapsedSinceOpen < FADE_OUT_MS && st.lastOpenTime > 0) {
+                    st.alpha = Math.max(0, 1 - elapsedSinceOpen / FADE_OUT_MS); // 约150ms短渐隐
+                } else {
+                    st.alpha = 0;
+                }
+
+                if (st.alpha > 0.01 && st.tips.length === 5) {
+                    for (let f = 0; f < 5; f++) {
+                        const tip = st.tips[f];
+                        const sprite = getAnimalSprite(f, st.hueShift);
+                        const drawSize = 54 * st.lastScale;
+
+                        // 小动物精准居中于对应指尖正上方，跟随手指实时移动并始终正向朝上
+                        const drawX = tip.x - drawSize / 2;
+                        const drawY = tip.y - drawSize - 6 * st.lastScale;
+
+                        ctx.save();
+                        ctx.globalAlpha = st.alpha;
+                        // 轻微白色外发光/投影，保证复杂背景清晰可读
+                        ctx.shadowColor = 'rgba(255, 255, 255, 0.92)';
+                        ctx.shadowBlur = 10;
+                        // 若为第2~5只手，做细微色相偏移区分
+                        if (st.hueShift > 0) {
+                            ctx.filter = `hue-rotate(${st.hueShift}deg)`;
+                        }
+                        // 关闭平滑保持像素风锐利边缘
+                        ctx.imageSmoothingEnabled = false;
+                        ctx.drawImage(sprite, drawX, drawY, drawSize, drawSize);
+                        ctx.restore();
+                    }
+                }
+            }
+
+            // ---- B. 更新并绘制四角星亮片粒子 ----
+            for (let i = particles.length - 1; i >= 0; i--) {
+                const p = particles[i];
+                p.life += dt;
+
+                // 物理规律：空气阻力减速 + 轻微重力下落
+                const drag = 0.965;
+                p.vx *= drag;
+                p.vy *= drag;
+                p.vy += 0.032 * (dt / 16); // 轻微重力
+
+                p.x += p.vx * (dt / 16);
+                p.y += p.vy * (dt / 16);
+                p.rotation += p.rotSpeed * (dt / 16);
+
+                // 计算距离初始拳头中心的位移比例
+                const traveled = Math.hypot(p.x - p.originX, p.y - p.originY);
+                const distRatio = traveled / p.maxDist;
+                const lifeRatio = p.life / p.maxLife;
+
+                // 正弦波闪烁呼吸感
+                const twinkle = 0.72 + Math.sin(now * p.freq + p.phase) * 0.28;
+                const scaleBreath = 0.88 + Math.sin(now * p.freq * 1.1 + p.phase) * 0.16;
+
+                let alpha = 1 - Math.pow(lifeRatio, 1.5);
+                // 到达最大扩散范围附近时透明度加速下降
+                if (distRatio > 0.75) {
+                    alpha *= Math.max(0, 1 - (distRatio - 0.75) * 3.0);
+                }
+                alpha *= twinkle;
+
+                if (p.life >= p.maxLife || alpha <= 0.01) {
+                    particles.splice(i, 1);
+                    continue;
+                }
+
+                drawFourPointStar(
+                    ctx,
+                    p.x,
+                    p.y,
+                    p.size * scaleBreath,
+                    p.aspect,
+                    p.rotation,
+                    p.color,
+                    alpha
+                );
+            }
+
+            requestAnimationFrame(renderLoop);
+        }
+
+        // ==========================================
+        // 8. 初始化摄像头与 MediaPipe Hands
+        // ==========================================
+        let cameraInstance = null;
+        let handsInstance = null;
+
+        async function initApp() {
+            errorOverlay.classList.add('hidden');
+            statusDot.className = 'w-2 h-2 rounded-full bg-yellow-400 animate-pulse';
+            statusText.textContent = '正在请求摄像头...';
+
+            try {
+                if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                    throw new Error('当前浏览器不支持摄像头访问。');
+                }
+
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: {
+                        facingMode: 'user',
+                        width: { ideal: 1280 },
+                        height: { ideal: 720 }
+                    },
+                    audio: false
+                });
+
+                videoEl.srcObject = stream;
+                await videoEl.play();
+
+                statusText.textContent = '正在加载手势识别...';
+
+                handsInstance = new Hands({
+                    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+                });
+
+                handsInstance.setOptions({
+                    maxNumHands: MAX_HANDS,
+                    modelComplexity: 1,
+                    // 适当降低置信度阈值，显著提升人物离镜头较远时的手势识别率与稳定性
+                    minDetectionConfidence: 0.45,
+                    minTrackingConfidence: 0.45
+                });
+
+                handsInstance.onResults(onHandResults);
+
+                cameraInstance = new Camera(videoEl, {
+                    onFrame: async () => {
+                        await handsInstance.send({ image: videoEl });
+                    },
+                    width: 1280,
+                    height: 720
+                });
+
+                await cameraInstance.start();
+
+                statusDot.className = 'w-2 h-2 rounded-full bg-emerald-400';
+                statusText.textContent = '识别已就绪 (最多5只手)';
+            } catch (err) {
+                console.error('摄像头启动失败:', err);
+                statusDot.className = 'w-2 h-2 rounded-full bg-rose-500';
+                statusText.textContent = '摄像头不可用';
+                errorMessage.textContent = err.name === 'NotAllowedError'
+                    ? '摄像头权限被拒绝。请在浏览器地址栏中允许摄像头权限后点击重试。'
+                    : '未检测到可用摄像头或权限受限，请检查设备连接后重试。';
+                errorOverlay.classList.remove('hidden');
+            }
+        }
+
+        retryBtn.addEventListener('click', initApp);
+
+        // 页面加载完成后自动启动摄像头与渲染循环
+        window.addEventListener('load', () => {
+            requestAnimationFrame(renderLoop);
+            initApp();
+        });
+    </script>
+</body>
+</html>
